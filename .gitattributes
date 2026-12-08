@@ -1,0 +1,3 @@
+# Toujours stocker et extraire les fichiers texte avec des fins de ligne LF,
+# même depuis Windows : CRLF casse les Makefiles et les scripts shell dans la CI.
+* text=auto eol=lf
