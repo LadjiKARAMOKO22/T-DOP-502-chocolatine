@@ -1,0 +1,151 @@
+name: chocolatine
+
+# Intégration continue de l'Infinite Calc :
+#   1. vérifie les deux versions (build, tests unitaires, lint) en parallèle ;
+#   2. si, et seulement si, les deux sont valides, pousse le commit sur le dépôt miroir.
+
+on:
+  push:
+    branches-ignore:
+      - "ga-ignore-**"
+  pull_request:
+    branches-ignore:
+      - "ga-ignore-**"
+  workflow_dispatch:
+
+# Moindre privilège : les jobs ont seulement besoin de lire le code.
+# Le push vers le miroir utilise sa propre deploy key SSH, pas le GITHUB_TOKEN.
+permissions:
+  contents: read
+
+# Un nouveau push sur la même branche rend l'exécution précédente obsolète.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CLI_EXECUTABLE: infinite_calc
+
+jobs:
+  cli:
+    name: CLI (C) - build, tests, lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: cli
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install the toolchain (from the README)
+        id: toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang make libcriterion-dev gcovr llvm libclang-rt-dev clang-tidy
+
+      # Les trois vérifications s'exécutent même si une précédente a échoué :
+      # une seule exécution signale tous les problèmes d'un coup. Le job échoue
+      # quand même si l'une d'elles échoue.
+      - name: Build
+        id: build
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        run: |
+          make
+          test -x "$CLI_EXECUTABLE"
+
+      - name: Smoke test of the executable
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          test "$(./"$CLI_EXECUTABLE" "(2 + 3) * 4 - 10 / 3")" = "17"
+          status=0
+          ./"$CLI_EXECUTABLE" "1 / 0" || status=$?
+          test "$status" -eq 84
+
+      - name: Unit tests
+        id: tests
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        run: make tests_run
+
+      - name: Coverage report
+        if: ${{ !cancelled() && steps.tests.outcome == 'success' }}
+        run: |
+          {
+            echo '### CLI coverage'
+            echo '```'
+            make coverage
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Lint
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        run: make lint
+
+  gui:
+    name: GUI (TypeScript) - build, tests, lint
+    runs-on: ubuntu-24.04
+    # Le README exige Node.js 24 ; actions/setup-node n'est pas autorisée,
+    # donc le job s'exécute dans l'image officielle Node.js 24.
+    container: node:24
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: gui
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      # On met en cache le cache de téléchargement de npm (pas node_modules) :
+      # 'npm ci' reste une installation propre et reproductible, mais ne
+      # retélécharge pas les paquets.
+      - name: Cache npm downloads
+        uses: actions/cache@v6
+        with:
+          path: ~/.npm
+          key: npm-${{ runner.os }}-node24-${{ hashFiles('gui/package-lock.json') }}
+          restore-keys: |
+            npm-${{ runner.os }}-node24-
+
+      - name: Install the dependencies
+        id: install
+        run: npm ci --no-audit --no-fund
+
+      - name: Build
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: npm run build
+
+      - name: Unit tests
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: npm test
+
+      - name: Lint
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: npm run lint
+
+  mirror:
+    name: Push to the mirror repository
+    needs: [cli, gui]
+    # Seules les vraies mises à jour du code sont copiées (pas les pull
+    # requests), et seulement là où un miroir est configuré : le dépôt miroir
+    # lui-même ne boucle donc pas.
+    if: ${{ github.event_name != 'pull_request' && vars.MIRROR_URL != '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Checkout (full history, a shallow clone cannot be pushed)
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Mirror the validated branch
+        uses: yesolutions/mirror-action@v0.7.0
+        with:
+          REMOTE: ${{ vars.MIRROR_URL }}
+          GIT_SSH_PRIVATE_KEY: ${{ secrets.GIT_SSH_PRIVATE_KEY }}
+          GIT_SSH_KNOWN_HOSTS: ${{ vars.GIT_SSH_KNOWN_HOSTS }}
+          # On pousse seulement le commit qui vient d'être validé, et non
+          # toutes les branches du dépôt (le comportement par défaut), qui
+          # peuvent contenir du code cassé.
+          PUSH_ALL_REFS: "false"
+          GIT_PUSH_ARGS: "--force"
