@@ -138,14 +138,21 @@ jobs:
         with:
           fetch-depth: 0
 
+      # Push fait directement avec git : l'action yesolutions/mirror-action
+      # écrivait known_hosts dans $HOME, mais ssh le cherchait dans le
+      # dossier personnel de root ("Host key verification failed").
+      # On pousse seulement le commit qui vient d'être validé, et non toutes
+      # les branches du dépôt, qui peuvent contenir du code cassé.
       - name: Mirror the validated branch
-        uses: yesolutions/mirror-action@v0.7.0
-        with:
-          REMOTE: ${{ vars.MIRROR_URL }}
+        env:
+          MIRROR_URL: ${{ vars.MIRROR_URL }}
           GIT_SSH_PRIVATE_KEY: ${{ secrets.GIT_SSH_PRIVATE_KEY }}
           GIT_SSH_KNOWN_HOSTS: ${{ vars.GIT_SSH_KNOWN_HOSTS }}
-          # On pousse seulement le commit qui vient d'être validé, et non
-          # toutes les branches du dépôt (le comportement par défaut), qui
-          # peuvent contenir du code cassé.
-          PUSH_ALL_REFS: "false"
-          GIT_PUSH_ARGS: "--force"
+        run: |
+          ssh_dir="$RUNNER_TEMP/mirror-ssh"
+          install -d -m 700 "$ssh_dir"
+          printf '%s\n' "$GIT_SSH_PRIVATE_KEY" > "$ssh_dir/key"
+          chmod 600 "$ssh_dir/key"
+          printf '%s\n' "$GIT_SSH_KNOWN_HOSTS" > "$ssh_dir/known_hosts"
+          export GIT_SSH_COMMAND="ssh -i $ssh_dir/key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$ssh_dir/known_hosts"
+          git push --force "$MIRROR_URL" "HEAD:$GITHUB_REF"
