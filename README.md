@@ -83,28 +83,29 @@ Le build, les tests et le lint s'exécutent même si une vérification précéde
 
 ### Miroir
 
-Le job `mirror` dépend de `cli` et de `gui` : il ne se lance que si toutes les vérifications ont réussi. Il utilise [`yesolutions/mirror-action`](https://github.com/yesolutions/mirror-action) pour pousser **uniquement la branche qui vient d'être validée** (`PUSH_ALL_REFS: "false"`). Une branche cassée ne peut donc jamais arriver sur le miroir.
+Le job `mirror` dépend de `cli` et de `gui` : il ne se lance que si toutes les vérifications ont réussi. Il pousse avec `git push --force` **uniquement la branche qui vient d'être validée**, et non toutes les branches du dépôt. Une branche cassée ne peut donc jamais arriver sur le miroir.
+
+Le push passe par HTTPS avec un jeton d'accès fin (*fine-grained personal access token*) limité au dépôt miroir. Une deploy key SSH ne suffit pas : GitHub refuse qu'elle crée ou modifie un fichier de `.github/workflows/` (`refusing to allow an OAuth App to create or update workflow ... without workflow scope`), alors que le miroir reçoit ce fichier.
 
 #### Configuration (une seule fois)
 
 1. Créer le dépôt miroir (personnel et privé), vide.
-2. Générer une paire de clés SSH dédiée à la CI, sans phrase de passe :
-   `ssh-keygen -t ed25519 -C "chocolatine-mirror" -N "" -f chocolatine_mirror`
-3. Dans le dépôt **miroir** : *Settings → Deploy keys → Add deploy key*, coller `chocolatine_mirror.pub` et cocher **Allow write access**.
-4. Dans **ce** dépôt, *Settings → Secrets and variables → Actions* :
-   - **Secrets** → `GIT_SSH_PRIVATE_KEY` : le contenu de `chocolatine_mirror` (la clé privée).
-   - **Variables** → `MIRROR_URL` : l'URL SSH du miroir, par exemple `git@github.com:<utilisateur>/<miroir>.git`.
-   - **Variables** → `GIT_SSH_KNOWN_HOSTS` : les clés SSH publiques de GitHub, obtenues avec `ssh-keyscan github.com`, après les avoir comparées aux [empreintes publiées par GitHub](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints).
-5. Supprimer les fichiers de clé locaux : la clé privée ne doit exister que sous forme de secret.
+2. Créer un jeton sur *Settings → Developer settings → Personal access tokens → Fine-grained tokens → Generate new token* :
+   - **Repository access** : *Only select repositories*, avec uniquement le dépôt miroir ;
+   - **Repository permissions** : **Contents** et **Workflows** en *Read and write* (**Metadata** passe tout seul en *Read-only*) ;
+   - **Expiration** : une date après la fin du projet. Une fois le jeton expiré, le job `mirror` échoue jusqu'à ce qu'un nouveau jeton remplace le secret.
+3. Dans **ce** dépôt, *Settings → Secrets and variables → Actions* (ou avec `gh secret set` / `gh variable set`) :
+   - **Secrets** → `MIRROR_TOKEN` : le jeton.
+   - **Variables** → `MIRROR_URL` : l'URL **HTTPS** du miroir, par exemple `https://github.com/<utilisateur>/<miroir>.git`.
 
 Le job `mirror` est ignoré quand `MIRROR_URL` n'est pas définie. C'est le cas dans le dépôt miroir lui-même : il reçoit aussi le fichier du workflow, et ne doit pas essayer de se pousser vers lui-même.
 
 ### Choix techniques
 
-- **Uniquement les actions autorisées** : `actions/checkout`, `actions/cache`, `yesolutions/mirror-action`. Node.js 24 vient de l'image Docker officielle `node:24` au lieu de `actions/setup-node`.
-- **Aucun secret dans le dépôt** : la clé privée est un secret GitHub (chiffré, masqué dans les logs). L'URL du miroir et les clés publiques de GitHub ne sont pas sensibles : ce sont des variables.
-- **Vérification de l'identité du serveur** : `GIT_SSH_KNOWN_HOSTS` est utilisé à la place de `GIT_SSH_NO_VERIFY_HOST`, qui accepterait n'importe quel serveur (attaque de l'homme du milieu).
-- **Deploy key plutôt qu'un token personnel** : elle ne donne accès qu'au dépôt miroir, pas à tout le compte.
+- **Uniquement les actions autorisées** : `actions/checkout` et `actions/cache`. Le miroir n'utilise pas d'action : un simple `git push` suffit, et on contrôle exactement ce qui est poussé. Node.js 24 vient de l'image Docker officielle `node:24` au lieu de `actions/setup-node`.
+- **Aucun secret dans le dépôt** : le jeton est un secret GitHub (chiffré, masqué dans les logs). L'URL du miroir n'est pas sensible : c'est une variable.
+- **Jeton limité au miroir** : un jeton fin n'a accès qu'au dépôt miroir, avec seulement les droits Contents et Workflows, et il expire. Un jeton classique ou une clé SSH de compte donnerait accès à tous les dépôts du compte.
+- **Pas de fuite du jeton du dépôt source** : le checkout du job `mirror` utilise `persist-credentials: false`, pour que le `GITHUB_TOKEN` ne soit pas envoyé au miroir.
 - **Droits minimaux** : `permissions: contents: read` pour le `GITHUB_TOKEN`.
 - **Environnement reproductible** : le runner est fixé (`ubuntu-24.04`, pas `ubuntu-latest`), Node.js est fixé à la version majeure exigée par le README, et `npm ci` installe exactement le contenu de `package-lock.json`.
 - **Rapidité** : les deux versions sont vérifiées en parallèle ; le cache de téléchargement de npm est conservé avec `actions/cache`, avec une clé basée sur `package-lock.json`. `node_modules` n'est pas mis en cache, pour que `npm ci` reparte toujours d'un état propre.
