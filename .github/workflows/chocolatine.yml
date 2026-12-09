@@ -14,7 +14,7 @@ on:
   workflow_dispatch:
 
 # Moindre privilège : les jobs ont seulement besoin de lire le code.
-# Le push vers le miroir utilise sa propre deploy key SSH, pas le GITHUB_TOKEN.
+# Le push vers le miroir utilise son propre jeton (MIRROR_TOKEN), pas le GITHUB_TOKEN.
 permissions:
   contents: read
 
@@ -137,22 +137,20 @@ jobs:
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
+          # Sinon le jeton du dépôt source serait aussi envoyé au miroir.
+          persist-credentials: false
 
-      # Push fait directement avec git : l'action yesolutions/mirror-action
-      # écrivait known_hosts dans $HOME, mais ssh le cherchait dans le
-      # dossier personnel de root ("Host key verification failed").
+      # Le push utilise un jeton d'accès fin (fine-grained PAT) limité au
+      # dépôt miroir, avec les droits Contents et Workflows : GitHub refuse
+      # qu'une deploy key SSH modifie .github/workflows/ sur le miroir.
+      # MIRROR_URL est l'adresse HTTPS du miroir (https://github.com/...).
       # On pousse seulement le commit qui vient d'être validé, et non toutes
       # les branches du dépôt, qui peuvent contenir du code cassé.
       - name: Mirror the validated branch
         env:
           MIRROR_URL: ${{ vars.MIRROR_URL }}
-          GIT_SSH_PRIVATE_KEY: ${{ secrets.GIT_SSH_PRIVATE_KEY }}
-          GIT_SSH_KNOWN_HOSTS: ${{ vars.GIT_SSH_KNOWN_HOSTS }}
+          MIRROR_TOKEN: ${{ secrets.MIRROR_TOKEN }}
         run: |
-          ssh_dir="$RUNNER_TEMP/mirror-ssh"
-          install -d -m 700 "$ssh_dir"
-          printf '%s\n' "$GIT_SSH_PRIVATE_KEY" > "$ssh_dir/key"
-          chmod 600 "$ssh_dir/key"
-          printf '%s\n' "$GIT_SSH_KNOWN_HOSTS" > "$ssh_dir/known_hosts"
-          export GIT_SSH_COMMAND="ssh -i $ssh_dir/key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$ssh_dir/known_hosts"
-          git push --force "$MIRROR_URL" "HEAD:$GITHUB_REF"
+          git push --force \
+            "https://x-access-token:${MIRROR_TOKEN}@${MIRROR_URL#https://}" \
+            "HEAD:$GITHUB_REF"
